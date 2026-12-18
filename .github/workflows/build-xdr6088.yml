@@ -1,0 +1,215 @@
+name: Build XDR6088 (mtwifi 7.6.6.1 + security patches 025-042)
+
+# Builds TP-Link TL-XDR6088 (MT7986, closed-source mt_wifi driver) from this fork
+# of padavanonly/immortalwrt-mt798x-6.6, branch openwrt-24.10-6.6.
+#
+# Usage: Actions tab -> this workflow -> Run workflow.
+#   build_tier = core : XDR6088 only, upstream mt7986-ax6000 defconfig (LuCI + extras), ~1.5-3 h
+#   build_tier = full : same defconfig but all upstream mt7986 devices, ~2-3 h
+#
+# Outputs are uploaded as a workflow artifact and copied into the auto-created
+# GitHub Release tagged fw-xdr6088-r<run number>.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_tier:
+        description: 'Build tier'
+        required: true
+        default: 'core'
+        type: choice
+        options:
+          - core
+          - full
+      jobs:
+        description: 'Parallel make jobs (-j)'
+        required: false
+        default: '4'
+      keep_releases:
+        description: 'How many old fw-xdr6088-* releases to keep'
+        required: false
+        default: '3'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-xdr6088-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: ${{ github.repository }}
+  SOURCE_BRANCH: openwrt-24.10-6.6
+  MTWIFI_PKG: package/mtk/drivers/mt_wifi
+
+jobs:
+  build:
+    name: XDR6088 ${{ inputs.build_tier }} build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space (hosted runner has ~14 GB free by default)
+        run: |
+          set -euo pipefail
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/share/swift /usr/local/.ghcup /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/lib/android /usr/share/miniconda \
+            /opt/az /usr/lib/mono /usr/share/gradle* /usr/lib/jvm /opt/google/chrome \
+            /usr/local/share/chromium /usr/lib/firefox /opt/microsoft /usr/share/msbuild \
+            /usr/local/share/powershell /opt/mssql* /usr/lib/llvm-* 2>/dev/null || true
+          sudo apt-get clean
+          sudo swapoff -a || true
+          sudo rm -f /swapfile /mnt/swapfile 2>/dev/null || true
+          df -h / | tail -1
+
+      - name: Checkout fork (full history needed by version scripts)
+        uses: actions/checkout@v4
+        with:
+          ref: openwrt-24.10-6.6
+          fetch-depth: 0
+
+      - name: Show source revision and verify security patches are present
+        run: |
+          set -euo pipefail
+          echo "HEAD: $(git log -1 --format='%H %ad %s' --date=iso)"
+          {
+            echo "## Source head"
+            echo "- repo: https://github.com/${SOURCE_REPO} @ ${SOURCE_BRANCH}"
+            echo "- commit: $(git log -1 --format='%H %s')"
+            echo
+            echo "## mt_wifi patches"
+            ls -1 "${MTWIFI_PKG}/patches" | grep -E '^0(25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40|41|42)-' || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          ls -1 "${MTWIFI_PKG}/patches" | grep -cE '^0(25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40|41|42)-' | grep -qx 18 || {
+            echo "::error::security patches 025..042 are missing from ${MTWIFI_PKG}/patches"; exit 1; }
+          echo "All 18 security patches (025..042) present."
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc g++ gawk make flex bison libncurses-dev libssl-dev \
+            zlib1g-dev libelf-dev git python3 python3-pyelftools swig rsync unzip zip \
+            file wget curl xz-utils zstd bzip2 subversion device-tree-compiler perl \
+            libmpc-dev libgmp3-dev libltdl-dev libglib2.0-dev libpython3-dev \
+            libreadline-dev libyaml-dev patch pkg-config bc cpio tar squashfs-tools \
+            time cmake liblzma-dev libbz2-dev libzstd-dev libgnutls28-dev gettext \
+            gperf libtool automake autoconf ninja-build re2c scons haveged ccache
+          # optional extras (some packages are not needed for this target; never fail on them)
+          sudo apt-get install -y --no-install-recommends \
+            gcc-multilib g++-multilib libc6-dev-i386 lib32gcc-s1 uglifyjs upx-ucl xxd \
+            xmlto help2man intltool libmpfr-dev p7zip-full lld llvm clang \
+            || echo "optional extras partially unavailable (ignored)"
+          df -h / | tail -1
+          nproc
+          free -h
+
+      - name: Prepare feeds
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Create .config
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.build_tier }}" = "full" ]; then
+            cp defconfig/mt7986-ax6000.config .config
+          else
+            cp defconfig/mt7986-xdr6088.config .config
+          fi
+          # local build hygiene: no debug info (keeps image and build dir small)
+          echo "# CONFIG_DEBUG_INFO is not set" >> .config
+          make defconfig
+          echo "---- effective device / wifi options ----"
+          grep -E 'CONFIG_TARGET_mediatek|CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_tplink_tl-xdr6088|CONFIG_PACKAGE_kmod-mt_wifi|CONFIG_MTK_CHIP_MT7986|CONFIG_DEBUG_INFO' .config | head -20
+          grep -q 'CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_tplink_tl-xdr6088=y' .config || { echo "::error::XDR6088 device not selected after defconfig"; exit 1; }
+          grep -q 'CONFIG_PACKAGE_kmod-mt_wifi=y' .config || { echo "::error::kmod-mt_wifi not enabled after defconfig"; exit 1; }
+
+      - name: Download sources (best effort; missing ones are retried during build)
+        run: |
+          set -o pipefail
+          make download -j8 2>&1 | tail -20 || make download -j1 V=s 2>&1 | tail -40 || true
+          df -h / | tail -1
+
+      - name: Build mt_wifi package first (fail fast on patch/compile errors)
+        run: |
+          set -o pipefail
+          make -j"${{ inputs.jobs }}" package/mtk/drivers/mt_wifi/compile V=s 2>&1 | tee build-mtwifi.log | tail -120
+          echo "---- mt_wifi.ko ----"
+          find build_dir -name mt_wifi.ko -exec ls -la {} \;
+          echo "---- patched source sanity ----"
+          SRC=$(find build_dir -path '*/mt_wifi/embedded/security/cmm_wpa.c' | head -1)
+          echo "patched cmm_wpa.c: ${SRC}"
+          grep -n 'get_random_bytes(random, 32)\|Never derive a personal-network PTK\|An AP acting as authenticator\|Reject role mismatches' "${SRC}"
+          for f in $(find build_dir -name mt_wifi.ko); do
+            echo "== ${f}"
+            strings -a "${f}" | grep -c 'get_random_bytes' || true
+          done
+
+      - name: Build firmware
+        run: |
+          set -o pipefail
+          make -j"${{ inputs.jobs }}" 2>&1 | tee build.log | tail -120
+          echo "---- images ----"
+          ls -la bin/targets/mediatek/filogic/
+
+      - name: Collect artifacts
+        id: collect
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          OUT=bin/targets/mediatek/filogic
+          shopt -s nullglob
+          cp -v $OUT/*xdr6088* artifacts/ 2>/dev/null || true
+          cp -v $OUT/sha256sums $OUT/profiles.json artifacts/ 2>/dev/null || true
+          cp -v .config artifacts/build.config 2>/dev/null || true
+          find build_dir -name mt_wifi.ko -exec cp -v {} artifacts/ \; 2>/dev/null || true
+          ls -la artifacts
+          test -n "$(ls -1 artifacts | grep -i xdr6088 || true)" || { echo "::error::no XDR6088 image produced"; exit 1; }
+          echo "tag=fw-xdr6088-r${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Artifacts (r${{ github.run_number }})"
+            echo '```'
+            ls -la artifacts
+            sha256sum artifacts/*xdr6088* 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xdr6088-${{ inputs.build_tier }}-r${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-logs-r${{ github.run_number }}
+          path: |
+            build-mtwifi.log
+            build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.collect.outputs.tag }}"
+          gh release create "$TAG" artifacts/* \
+            --repo "${{ github.repository }}" \
+            --title "TL-XDR6088 firmware (${{ inputs.build_tier }}) - mt_wifi security patches 025-042" \
+            --notes "Auto-built from ${SOURCE_REPO}@${SOURCE_BRANCH} $(git log -1 --format='%h %s') with mt_wifi 7.6.6.1 + patches 025..042 (upstream commit 711843c0)." \
+            --prerelease
+          # prune old auto releases (keep newest N)
+          keep="${{ inputs.keep_releases }}"
+          gh release list --repo "${{ github.repository }}" --limit 100 --json tagName --jq '.[].tagName' \
+            | grep '^fw-xdr6088-' | sort -V | head -n -"$keep" \
+            | while read -r old; do echo "deleting old release $old"; gh release delete "$old" --repo "${{ github.repository }}" --yes --cleanup-tag || true; done

@@ -123,9 +123,10 @@ jobs:
           echo "# CONFIG_DEBUG_INFO is not set" >> .config
           make defconfig
           echo "---- effective device / wifi options ----"
-          grep -E 'CONFIG_TARGET_mediatek|CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_tplink_tl-xdr6088|CONFIG_PACKAGE_kmod-mt_wifi|CONFIG_MTK_CHIP_MT7986|CONFIG_DEBUG_INFO' .config | head -20
-          grep -q 'CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_tplink_tl-xdr6088=y' .config || { echo "::error::XDR6088 device not selected after defconfig"; exit 1; }
-          grep -q 'CONFIG_PACKAGE_kmod-mt_wifi=y' .config || { echo "::error::kmod-mt_wifi not enabled after defconfig"; exit 1; }
+          # NOTE: never pipe grep into head under pipefail (SIGPIPE -> exit 141); use sed -n instead
+          grep -E '^CONFIG_TARGET_mediatek(_filogic)?=|^CONFIG_TARGET_mediatek_filogic_DEVICE_|^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_tplink_tl-xdr6088=|^CONFIG_PACKAGE_kmod-mt_wifi=|^CONFIG_MTK_CHIP_MT7986=|^CONFIG_DEBUG_INFO' .config | sed -n '1,40p'
+          grep -qx 'CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_tplink_tl-xdr6088=y' .config || { echo "::error::XDR6088 device not selected after defconfig"; exit 1; }
+          grep -qx 'CONFIG_PACKAGE_kmod-mt_wifi=y' .config || { echo "::error::kmod-mt_wifi not enabled after defconfig"; exit 1; }
 
       - name: Download sources (best effort; missing ones are retried during build)
         run: |
@@ -133,20 +134,40 @@ jobs:
           make download -j8 2>&1 | tail -20 || make download -j1 V=s 2>&1 | tail -40 || true
           df -h / | tail -1
 
+      - name: Build tools and toolchain
+        run: |
+          set -o pipefail
+          make -j"${{ inputs.jobs }}" tools/install V=s 2>&1 | tee build-tools.log | tail -30
+          make -j"${{ inputs.jobs }}" toolchain/install V=s 2>&1 | tee build-toolchain.log | tail -30
+          df -h / | tail -1
+
+      - name: Build kernel (needed before kmod-mt_wifi)
+        run: |
+          set -o pipefail
+          make -j"${{ inputs.jobs }}" target/linux/compile V=s 2>&1 | tee build-kernel.log | tail -40
+          df -h / | tail -1
+
       - name: Build mt_wifi package first (fail fast on patch/compile errors)
         run: |
           set -o pipefail
-          make -j"${{ inputs.jobs }}" package/mtk/drivers/mt_wifi/compile V=s 2>&1 | tee build-mtwifi.log | tail -120
+          make -j"${{ inputs.jobs }}" package/mtk/drivers/mt_wifi/compile V=s 2>&1 | tee build-mtwifi.log | tail -150
           echo "---- mt_wifi.ko ----"
           find build_dir -name mt_wifi.ko -exec ls -la {} \;
           echo "---- patched source sanity ----"
-          SRC=$(find build_dir -path '*/mt_wifi/embedded/security/cmm_wpa.c' | head -1)
+          SRC=$(find build_dir -path '*/mt_wifi/embedded/security/cmm_wpa.c' | sed -n '1p')
           echo "patched cmm_wpa.c: ${SRC}"
           grep -n 'get_random_bytes(random, 32)\|Never derive a personal-network PTK\|An AP acting as authenticator\|Reject role mismatches' "${SRC}"
           for f in $(find build_dir -name mt_wifi.ko); do
             echo "== ${f}"
             strings -a "${f}" | grep -c 'get_random_bytes' || true
           done
+          {
+            echo "### mt_wifi build"
+            echo '```'
+            grep -n 'get_random_bytes(random, 32)\|Never derive a personal-network PTK\|An AP acting as authenticator\|Reject role mismatches' "${SRC}" || true
+            find build_dir -name mt_wifi.ko -exec ls -la {} \; || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build firmware
         run: |
@@ -191,6 +212,9 @@ jobs:
         with:
           name: failure-logs-r${{ github.run_number }}
           path: |
+            build-tools.log
+            build-toolchain.log
+            build-kernel.log
             build-mtwifi.log
             build.log
           if-no-files-found: ignore
